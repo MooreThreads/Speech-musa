@@ -267,7 +267,14 @@ def resolve_rnnt_loss(loss_name: str, blank_idx: int, loss_kwargs: dict = None) 
         _warn_unused_additional_kwargs(loss_name, loss_kwargs)
 
     elif loss_name == 'pytorch':
-        loss_func = RNNTLossPytorch(blank=blank_idx, reduction='none')
+        fastemit_lambda = loss_kwargs.pop('fastemit_lambda', 0.0)
+        clamp = loss_kwargs.pop('clamp', -1.0)
+        loss_func = RNNTLossPytorch(
+            blank=blank_idx,
+            reduction='none',
+            fastemit_lambda=fastemit_lambda,
+            clamp=clamp,
+        )
         _warn_unused_additional_kwargs(loss_name, loss_kwargs)
 
     elif loss_name == 'multiblank_rnnt':
@@ -414,8 +421,17 @@ class RNNTLoss(Loss):
 
         self._blank = num_classes
         self.reduction = reduction
-        self._loss = resolve_rnnt_loss(loss_name, blank_idx=self._blank, loss_kwargs=loss_kwargs)
+        self._requested_loss_name = loss_name
+        # Keep the default API usable in offline MUSA installations where neither
+        # Numba nor warp-rnnt is available.  The PyTorch implementation executes
+        # natively on MUSA and is also a useful correctness reference.
+        if loss_name == "default" and not RNNT_LOSS_RESOLVER["default"].is_available:
+            loss_name = "pytorch"
+        self._resolved_loss_name = loss_name
+        self._loss_kwargs = {} if loss_kwargs is None else dict(loss_kwargs)
+        self._loss = resolve_rnnt_loss(loss_name, blank_idx=self._blank, loss_kwargs=dict(self._loss_kwargs))
         self._force_float32 = RNNT_LOSS_RESOLVER[loss_name].force_float32
+        self._musa_loss = None
         self._fp16_compat_checked = False
 
     def reduce(self, losses, target_lengths):
@@ -480,15 +496,50 @@ class RNNTLoss(Loss):
         if targets.shape[1] != max_targets_len:
             targets = targets.narrow(dim=1, start=0, length=max_targets_len).contiguous()
 
+        # On MUSA, replace CUDA/Numba-only implementations with the native
+        # PyTorch/Triton implementation while retaining the requested semantics.
+        loss_impl = self._loss
+        if log_probs.device.type == "musa" and self._resolved_loss_name in {
+            "default",
+            "warprnnt_numba",
+            "tdt",
+            "multiblank_rnnt",
+        }:
+            if self._musa_loss is None:
+                if self._resolved_loss_name == "tdt":
+                    loss_impl = TDTLossPytorch(
+                        blank=self._blank,
+                        durations=self._loss_kwargs.get("durations") or [],
+                        reduction="none",
+                        sigma=self._loss_kwargs.get("sigma", 0.0),
+                    )
+                elif self._resolved_loss_name == "multiblank_rnnt":
+                    loss_impl = MultiblankRNNTLossPytorch(
+                        blank=self._blank,
+                        big_blank_durations=self._loss_kwargs.get("big_blank_durations") or [],
+                        reduction="none",
+                        sigma=self._loss_kwargs.get("sigma", 0.0),
+                    )
+                else:
+                    loss_impl = RNNTLossPytorch(
+                        blank=self._blank,
+                        reduction="none",
+                        fastemit_lambda=self._loss_kwargs.get("fastemit_lambda", 0.0),
+                        clamp=self._loss_kwargs.get("clamp", -1.0),
+                    )
+                self._musa_loss = loss_impl
+            else:
+                loss_impl = self._musa_loss
+
         # Temporarily override loss reduction
-        loss_reduction = self._loss.reduction
-        self._loss.reduction = None
+        loss_reduction = loss_impl.reduction
+        loss_impl.reduction = None
 
         # Compute RNNT loss
-        loss = self._loss(acts=log_probs, labels=targets, act_lens=input_lengths, label_lens=target_lengths)
+        loss = loss_impl(acts=log_probs, labels=targets, act_lens=input_lengths, label_lens=target_lengths)
 
         # Loss reduction can be dynamic, so reset it after call
-        self._loss.reduction = loss_reduction
+        loss_impl.reduction = loss_reduction
 
         # reduce here using our own reduction function
         if self.reduction is not None:

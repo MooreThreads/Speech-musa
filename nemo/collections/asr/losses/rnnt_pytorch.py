@@ -19,6 +19,7 @@ import torch
 
 from nemo.core.classes import Loss
 from nemo.core.neural_types import LabelsType, LengthsType, LogprobsType, LossType, NeuralType
+from nemo.utils.device import resolve_device
 
 
 class RNNTLossPytorch(Loss):
@@ -40,20 +41,33 @@ class RNNTLossPytorch(Loss):
         """
         return {"loss": NeuralType(elements_type=LossType())}
 
-    def __init__(self, blank, reduction):
+    def __init__(self, blank, reduction, fastemit_lambda: float = 0.0, clamp: float = -1.0):
         super().__init__()
         self.blank = blank
         self.reduction = reduction
+        self.fastemit_lambda = float(fastemit_lambda)
+        self.clamp = float(clamp) if clamp > 0 else 0.0
 
     def forward(self, acts, labels, act_lens, label_lens):
+        if acts.device.type == "musa":
+            return self._forward_musa(acts, labels, act_lens, label_lens)
+
+        return self._forward_torch(acts, labels, act_lens, label_lens)
+
+    def _forward_torch(self, acts, labels, act_lens, label_lens):
         # CPU patch for FP16
         if not acts.is_cuda and acts.dtype == torch.float16:
             acts = acts.float()
+
+        if self.clamp > 0.0:
+            acts = _LogSoftmaxGradModification.apply(acts, self.clamp)
 
         acts = torch.log_softmax(acts, -1)
 
         forward_logprob = self.compute_forward_prob(acts, labels, act_lens, label_lens)
         losses = -forward_logprob
+        if self.fastemit_lambda > 0.0:
+            losses = losses - self.fastemit_lambda * forward_logprob
         if self.reduction == 'mean_batch':
             losses = losses.mean()  # global batch size average
         elif self.reduction == 'mean':
@@ -63,6 +77,73 @@ class RNNTLossPytorch(Loss):
         elif self.reduction == 'mean_volume':
             losses = losses.sum() / label_lens.sum()  # same as above but longer samples weigh more
 
+        return losses
+
+    def _forward_musa(self, acts, labels, act_lens, label_lens):
+        """Run the MUSA implementation with Triton log-probability extraction.
+
+        The dynamic-programming recurrence remains expressed in PyTorch so autograd
+        computes gradients on the MUSA device.  Triton performs the bandwidth-heavy
+        log-softmax/gather operation and is available in the supplied MUSA runtime.
+        """
+        from nemo.collections.asr.parts.k2.rnnt_logprobs_triton import rnnt_logprobs_triton
+
+        if acts.dtype == torch.float16:
+            acts = acts.float()
+        if self.clamp > 0.0:
+            acts = _LogSoftmaxGradModification.apply(acts, self.clamp)
+        acts = acts.contiguous()
+
+        target_scores, blank_scores = rnnt_logprobs_triton(
+            acts,
+            labels,
+            self.blank,
+            act_lens,
+            label_lens,
+        )
+        batch_size, max_time, max_target = target_scores.shape
+        log_alpha = torch.full(
+            (batch_size, max_time, max_target), -float("inf"), dtype=target_scores.dtype, device=acts.device
+        )
+        log_alpha[:, 0, 0] = 0.0
+
+        for t in range(max_time):
+            for u in range(max_target):
+                if t == 0 and u == 0:
+                    continue
+                if t == 0:
+                    log_alpha[:, t, u] = log_alpha[:, t, u - 1] + target_scores[:, t, u - 1]
+                elif u == 0:
+                    log_alpha[:, t, u] = log_alpha[:, t - 1, u] + blank_scores[:, t - 1, u]
+                else:
+                    log_alpha[:, t, u] = torch.logsumexp(
+                        torch.stack(
+                            [
+                                log_alpha[:, t - 1, u] + blank_scores[:, t - 1, u],
+                                log_alpha[:, t, u - 1] + target_scores[:, t, u - 1],
+                            ]
+                        ),
+                        dim=0,
+                    )
+
+        batch_indices = torch.arange(batch_size, device=acts.device)
+        final_time = act_lens - 1
+        final_target = label_lens
+        log_prob = log_alpha[batch_indices, final_time, final_target] + blank_scores[
+            batch_indices, final_time, final_target
+        ]
+        losses = -log_prob
+        if self.fastemit_lambda > 0.0:
+            losses = losses - self.fastemit_lambda * log_prob
+
+        if self.reduction == 'mean_batch':
+            losses = losses.mean()
+        elif self.reduction == 'mean':
+            losses = torch.div(losses, label_lens).mean()
+        elif self.reduction == 'sum':
+            losses = losses.sum()
+        elif self.reduction == 'mean_volume':
+            losses = losses.sum() / label_lens.sum()
         return losses
 
     def compute_forward_prob(self, acts, labels, act_lens, label_lens):
@@ -181,8 +262,8 @@ class TDTLossPytorch(Loss):
         """
         B, T, U, _ = acts.shape
 
-        log_alpha = torch.zeros(B, T, U)
-        log_alpha = log_alpha.cuda()
+        device = resolve_device(reference=acts)
+        log_alpha = torch.zeros(B, T, U, device=device)
         for b in range(B):
             for t in range(T):
                 for u in range(U):
@@ -227,7 +308,7 @@ class TDTLossPytorch(Loss):
 
         log_probs = []
         for b in range(B):
-            tt = torch.Tensor([-1000.0]).cuda()[0]
+            tt = torch.tensor(-1000.0, device=device)
 
             # need to loop over all possible ways that blank with different durations contributes to the final loss.
             for n, l in enumerate(self.durations):
@@ -369,3 +450,16 @@ class MultiblankRNNTLossPytorch(Loss):
         log_prob = torch.stack(log_probs)
 
         return log_prob, log_alpha
+
+
+class _LogSoftmaxGradModification(torch.autograd.Function):
+    """Identity in the forward pass with bounded gradients for RNNT clamp."""
+
+    @staticmethod
+    def forward(ctx, acts, clamp):
+        ctx.clamp = float(clamp)
+        return acts
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output.clamp(min=-ctx.clamp, max=ctx.clamp), None
